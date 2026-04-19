@@ -521,7 +521,10 @@ fn ser_u256_decimal_str<S: Serializer>(
     serializer.serialize_str(&value.to_string())
 }
 
-fn ser_b256_hex<S: Serializer>(value: &B256, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+fn ser_b256_hex<S: Serializer>(
+    value: &B256,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
     serializer.serialize_str(&format!("{:#x}", value))
 }
 

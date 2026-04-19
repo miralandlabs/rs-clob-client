@@ -1394,8 +1394,8 @@ mod authenticated {
         TotalUserEarningResponse, TradeResponse, UserEarningResponse, UserRewardsEarningResponse,
     };
     use polymarket_client_sdk::clob::types::{
-        AssetType, OrderStatusType, OrderType, Side, SignableOrder, TickSize,
-        TradeStatusType, TraderSide,
+        AssetType, OrderStatusType, OrderType, Side, SignableOrder, TickSize, TradeStatusType,
+        TraderSide,
     };
     #[cfg(feature = "heartbeats")]
     use polymarket_client_sdk::error::Synchronization;
