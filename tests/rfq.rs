@@ -305,8 +305,8 @@ mod execution {
             .token_id(token_1())
             .maker(maker)
             .signer(maker)
-            .taker(Address::ZERO)
-            .nonce(0)
+
+
             .expiration(0)
             .side(Side::Buy)
             .fee_rate_bps(0)
@@ -345,8 +345,8 @@ mod execution {
             .token_id(token_1())
             .maker(maker)
             .signer(maker)
-            .taker(Address::ZERO)
-            .nonce(0)
+
+
             .expiration(0)
             .side(Side::Buy)
             .fee_rate_bps(0)

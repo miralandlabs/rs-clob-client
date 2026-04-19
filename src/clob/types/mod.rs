@@ -1,13 +1,13 @@
 use std::fmt;
 
 use alloy::core::sol;
-use alloy::primitives::{Signature, U256};
+use alloy::primitives::{B256, Signature, U256};
 use bon::Builder;
 use rust_decimal_macros::dec;
 use serde::ser::{Error as _, SerializeStruct as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_repr::Serialize_repr;
-use serde_with::{DisplayFromStr, serde_as};
+use serde_with::serde_as;
 use strum_macros::Display;
 
 use crate::Result;
@@ -423,34 +423,25 @@ impl<'de> Deserialize<'de> for TickSize {
 }
 
 sol! {
-    /// Alloy solidity type representing an order in the context of the Polymarket exchange
+    /// CLOB V2 exchange order — EIP-712 struct ([`CTF_EXCHANGE_V2_ORDER_STRUCT`] in py-clob-client-v2).
     ///
-    /// <!-- The CLOB expects all `uint256` types, [`U256`], excluding `salt`, to be presented as a
-    /// string so we must serialize as Display, which for U256 is lower hex-encoded string.
-    /// -->
+    /// `expiration` for GTD is **not** part of the typed data; it is sent on the wire only
+    /// ([`SignableOrder::wire_expiration`] / [`SignedOrder::wire_expiration`]).
     #[non_exhaustive]
-    #[serde_as]
-    #[derive(Serialize, Debug, Default, PartialEq)]
+    #[derive(Debug, Default, PartialEq)]
     struct Order {
-        #[serde(serialize_with = "ser_salt")]
         uint256 salt;
         address maker;
         address signer;
-        address taker;
-        #[serde_as(as = "DisplayFromStr")]
         uint256 tokenId;
-        #[serde_as(as = "DisplayFromStr")]
         uint256 makerAmount;
-        #[serde_as(as = "DisplayFromStr")]
         uint256 takerAmount;
-        #[serde_as(as = "DisplayFromStr")]
-        uint256 expiration;
-        #[serde_as(as = "DisplayFromStr")]
-        uint256 nonce;
-        #[serde_as(as = "DisplayFromStr")]
-        uint256 feeRateBps;
-        uint8   side;
-        uint8   signatureType;
+        uint8 side;
+        uint8 signatureType;
+        /// Milliseconds since Unix epoch — replaces the V1 per-address nonce.
+        uint256 timestamp;
+        bytes32 metadata;
+        bytes32 builder;
     }
 }
 
@@ -465,12 +456,16 @@ fn ser_salt<S: Serializer>(value: &U256, serializer: S) -> std::result::Result<S
 }
 
 #[non_exhaustive]
-#[derive(Clone, Debug, Default, Serialize, Builder, PartialEq)]
+#[derive(Clone, Debug, Default, Builder, PartialEq)]
 pub struct SignableOrder {
     pub order: Order,
     pub order_type: OrderType,
-    #[serde(rename = "postOnly", skip_serializing_if = "Option::is_none")]
     pub post_only: Option<bool>,
+    /// `expiration` field on the wire (not in the EIP-712 struct for V2). Use `0` unless GTD.
+    #[builder(default)]
+    pub wire_expiration: U256,
+    #[builder(default)]
+    pub defer_exec: bool,
 }
 
 #[non_exhaustive]
@@ -481,10 +476,13 @@ pub struct SignedOrder {
     pub order_type: OrderType,
     pub owner: ApiKey,
     pub post_only: Option<bool>,
+    #[builder(default)]
+    pub wire_expiration: U256,
+    #[builder(default)]
+    pub defer_exec: bool,
 }
 
-/// Helper struct for serializing Order with signature injected.
-/// This avoids the overhead of `serde_json::to_value()` followed by mutation.
+/// CLOB V2 `POST /order` body — see `py_clob_client_v2.order_utils.model.order_data_v2.order_to_json_v2`.
 #[serde_as]
 #[derive(Serialize)]
 struct OrderWithSignature<'order> {
@@ -492,60 +490,69 @@ struct OrderWithSignature<'order> {
     salt: &'order U256,
     maker: &'order alloy::primitives::Address,
     signer: &'order alloy::primitives::Address,
-    taker: &'order alloy::primitives::Address,
-    #[serde_as(as = "DisplayFromStr")]
+    #[serde(serialize_with = "ser_u256_decimal_str")]
     #[serde(rename = "tokenId")]
     token_id: &'order U256,
-    #[serde_as(as = "DisplayFromStr")]
+    #[serde(serialize_with = "ser_u256_decimal_str")]
     #[serde(rename = "makerAmount")]
     maker_amount: &'order U256,
-    #[serde_as(as = "DisplayFromStr")]
+    #[serde(serialize_with = "ser_u256_decimal_str")]
     #[serde(rename = "takerAmount")]
     taker_amount: &'order U256,
-    #[serde_as(as = "DisplayFromStr")]
-    expiration: &'order U256,
-    #[serde_as(as = "DisplayFromStr")]
-    nonce: &'order U256,
-    #[serde_as(as = "DisplayFromStr")]
-    #[serde(rename = "feeRateBps")]
-    fee_rate_bps: &'order U256,
-    /// Side serialized as "BUY"/"SELL" string (CLOB API requirement)
+    /// Side serialized as `"BUY"` / `"SELL"` strings (CLOB API).
     side: Side,
+    #[serde(serialize_with = "ser_u256_decimal_str")]
+    expiration: &'order U256,
     #[serde(rename = "signatureType")]
     signature_type: u8,
-    /// Signature injected into the order object
+    #[serde(serialize_with = "ser_u256_decimal_str")]
+    timestamp: &'order U256,
+    #[serde(serialize_with = "ser_b256_hex")]
+    metadata: &'order B256,
+    #[serde(serialize_with = "ser_b256_hex")]
+    builder: &'order B256,
     signature: String,
+}
+
+fn ser_u256_decimal_str<S: Serializer>(
+    value: &U256,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&value.to_string())
+}
+
+fn ser_b256_hex<S: Serializer>(value: &B256, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&format!("{:#x}", value))
 }
 
 // CLOB expects a struct that has the `signature` "folded" into the `order` key
 impl Serialize for SignedOrder {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let len = if self.post_only.is_some() { 4 } else { 3 };
+        let len = if self.post_only.is_some() { 5 } else { 4 };
         let mut st = serializer.serialize_struct("SignedOrder", len)?;
 
-        // Convert numeric side to Side enum for string serialization
         let side = Side::try_from(self.order.side).map_err(S::Error::custom)?;
 
-        // Serialize order directly with signature injected, avoiding intermediate JSON tree
         let order_with_sig = OrderWithSignature {
             salt: &self.order.salt,
             maker: &self.order.maker,
             signer: &self.order.signer,
-            taker: &self.order.taker,
             token_id: &self.order.tokenId,
             maker_amount: &self.order.makerAmount,
             taker_amount: &self.order.takerAmount,
-            expiration: &self.order.expiration,
-            nonce: &self.order.nonce,
-            fee_rate_bps: &self.order.feeRateBps,
             side,
+            expiration: &self.wire_expiration,
             signature_type: self.order.signatureType,
+            timestamp: &self.order.timestamp,
+            metadata: &self.order.metadata,
+            builder: &self.order.builder,
             signature: self.signature.to_string(),
         };
 
         st.serialize_field("order", &order_with_sig)?;
         st.serialize_field("orderType", &self.order_type)?;
         st.serialize_field("owner", &self.owner)?;
+        st.serialize_field("deferExec", &self.defer_exec)?;
         if let Some(post_only) = self.post_only {
             st.serialize_field("postOnly", &post_only)?;
         }
@@ -716,6 +723,8 @@ mod tests {
             order_type: OrderType::GTC,
             owner: ApiKey::nil(),
             post_only: None,
+            wire_expiration: U256::ZERO,
+            defer_exec: false,
         };
 
         let value = to_value(&signed_order).expect("serialize SignedOrder");

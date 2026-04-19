@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alloy::primitives::U256;
+use alloy::primitives::{B256, U256};
 use chrono::{DateTime, Utc};
 use rand::RngExt as _;
 use rust_decimal::prelude::ToPrimitive as _;
@@ -44,12 +44,15 @@ pub struct OrderBuilder<OrderKind, K: AuthKind> {
     pub(crate) size: Option<Decimal>,
     pub(crate) amount: Option<Amount>,
     pub(crate) side: Option<Side>,
-    pub(crate) nonce: Option<u64>,
     pub(crate) expiration: Option<DateTime<Utc>>,
-    pub(crate) taker: Option<Address>,
     pub(crate) order_type: Option<OrderType>,
     pub(crate) post_only: Option<bool>,
     pub(crate) funder: Option<Address>,
+    /// Optional EIP-712 `metadata` (`bytes32`). Default: zero.
+    pub(crate) metadata: Option<B256>,
+    /// Optional EIP-712 `builder` (`bytes32`). Default: zero.
+    pub(crate) builder: Option<B256>,
+    pub(crate) defer_exec: bool,
     pub(crate) _kind: PhantomData<OrderKind>,
 }
 
@@ -68,22 +71,30 @@ impl<OrderKind, K: AuthKind> OrderBuilder<OrderKind, K> {
         self
     }
 
-    /// Sets the nonce for this builder.
-    #[must_use]
-    pub fn nonce(mut self, nonce: u64) -> Self {
-        self.nonce = Some(nonce);
-        self
-    }
-
     #[must_use]
     pub fn expiration(mut self, expiration: DateTime<Utc>) -> Self {
         self.expiration = Some(expiration);
         self
     }
 
+    /// CLOB V2 EIP-712 `metadata` (`bytes32`). Default: zero.
     #[must_use]
-    pub fn taker(mut self, taker: Address) -> Self {
-        self.taker = Some(taker);
+    pub fn metadata(mut self, metadata: B256) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// CLOB V2 EIP-712 `builder` (`bytes32`). Default: zero.
+    #[must_use]
+    pub fn builder_code(mut self, builder: B256) -> Self {
+        self.builder = Some(builder);
+        self
+    }
+
+    /// Sets `deferExec` on the posted order body (CLOB V2).
+    #[must_use]
+    pub fn defer_exec(mut self, defer_exec: bool) -> Self {
+        self.defer_exec = defer_exec;
         self
     }
 
@@ -146,7 +157,6 @@ impl<K: AuthKind> OrderBuilder<Limit, K> {
             )));
         }
 
-        let fee_rate = self.client.fee_rate_bps(token_id).await?;
         let minimum_tick_size = self
             .client
             .tick_size(token_id)
@@ -190,13 +200,11 @@ impl<K: AuthKind> OrderBuilder<Limit, K> {
             )));
         }
 
-        let nonce = self.nonce.unwrap_or(0);
-        let expiration = self.expiration.unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
-        let taker = self.taker.unwrap_or(Address::ZERO);
+        let expiration_dt = self.expiration.unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
         let order_type = self.order_type.unwrap_or(OrderType::GTC);
         let post_only = Some(self.post_only.unwrap_or(false));
 
-        if !matches!(order_type, OrderType::GTD) && expiration > DateTime::<Utc>::UNIX_EPOCH {
+        if !matches!(order_type, OrderType::GTD) && expiration_dt > DateTime::<Utc>::UNIX_EPOCH {
             return Err(Error::validation(
                 "Only GTD orders may have a non-zero expiration",
             ));
@@ -231,21 +239,24 @@ impl<K: AuthKind> OrderBuilder<Limit, K> {
 
         let salt = to_ieee_754_int((self.salt_generator)());
 
+        let wire_expiration = if matches!(order_type, OrderType::GTD) {
+            U256::from(expiration_dt.timestamp().max(0) as u64)
+        } else {
+            U256::ZERO
+        };
+
         let order = Order {
             salt: U256::from(salt),
             maker: self.funder.unwrap_or(self.signer),
-            taker,
+            signer: self.signer,
             tokenId: token_id,
             makerAmount: U256::from(to_fixed_u128(maker_amount)),
             takerAmount: U256::from(to_fixed_u128(taker_amount)),
             side: side as u8,
-            feeRateBps: U256::from(fee_rate.base_fee),
-            nonce: U256::from(nonce),
-            signer: self.signer,
-            expiration: U256::from(expiration.timestamp().to_u64().ok_or(Error::validation(
-                format!("Unable to represent expiration {expiration} as a u64"),
-            ))?),
             signatureType: self.signature_type as u8,
+            timestamp: now_millis_u256(),
+            metadata: self.metadata.unwrap_or(B256::ZERO),
+            builder: self.builder.unwrap_or(B256::ZERO),
         };
 
         #[cfg(feature = "tracing")]
@@ -255,6 +266,8 @@ impl<K: AuthKind> OrderBuilder<Limit, K> {
             order,
             order_type,
             post_only,
+            wire_expiration,
+            defer_exec: self.defer_exec,
         })
     }
 }
@@ -362,9 +375,6 @@ impl<K: AuthKind> OrderBuilder<Market, K> {
             .amount
             .ok_or_else(|| Error::validation("Unable to build Order due to missing amount"))?;
 
-        let nonce = self.nonce.unwrap_or(0);
-        let taker = self.taker.unwrap_or(Address::ZERO);
-
         let order_type = self.order_type.clone().unwrap_or(OrderType::FAK);
         let post_only = self.post_only;
         if post_only == Some(true) {
@@ -383,8 +393,6 @@ impl<K: AuthKind> OrderBuilder<Market, K> {
             .await?
             .minimum_tick_size
             .as_decimal();
-        let fee_rate = self.client.fee_rate_bps(token_id).await?;
-
         let decimals = minimum_tick_size.scale();
 
         // Ensure that the market price returned internally is truncated to our tick size
@@ -446,16 +454,15 @@ impl<K: AuthKind> OrderBuilder<Market, K> {
         let order = Order {
             salt: U256::from(salt),
             maker: self.funder.unwrap_or(self.signer),
-            taker,
+            signer: self.signer,
             tokenId: token_id,
             makerAmount: U256::from(to_fixed_u128(maker_amount)),
             takerAmount: U256::from(to_fixed_u128(taker_amount)),
             side: side as u8,
-            feeRateBps: U256::from(fee_rate.base_fee),
-            nonce: U256::from(nonce),
-            signer: self.signer,
-            expiration: U256::ZERO,
             signatureType: self.signature_type as u8,
+            timestamp: now_millis_u256(),
+            metadata: self.metadata.unwrap_or(B256::ZERO),
+            builder: self.builder.unwrap_or(B256::ZERO),
         };
 
         #[cfg(feature = "tracing")]
@@ -465,6 +472,8 @@ impl<K: AuthKind> OrderBuilder<Market, K> {
             order,
             order_type,
             post_only: None,
+            wire_expiration: U256::ZERO,
+            defer_exec: self.defer_exec,
         })
     }
 }
@@ -482,6 +491,15 @@ fn to_fixed_u128(d: Decimal) -> u128 {
 /// Mask the salt to be <= 2^53 - 1, as the backend parses as an IEEE 754.
 fn to_ieee_754_int(salt: u64) -> u64 {
     salt & ((1 << 53) - 1)
+}
+
+fn now_millis_u256() -> U256 {
+    U256::from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time went backwards")
+            .as_millis() as u128,
+    )
 }
 
 #[must_use]

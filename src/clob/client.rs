@@ -61,7 +61,7 @@ use crate::{
 };
 
 const ORDER_NAME: Option<Cow<'static, str>> = Some(Cow::Borrowed("Polymarket CTF Exchange"));
-const VERSION: Option<Cow<'static, str>> = Some(Cow::Borrowed("1"));
+const VERSION: Option<Cow<'static, str>> = Some(Cow::Borrowed("2"));
 
 const TERMINAL_CURSOR: &str = "LTE="; // base64("-1")
 
@@ -1438,6 +1438,8 @@ impl<K: Kind> Client<Authenticated<K>> {
             order,
             order_type,
             post_only,
+            wire_expiration,
+            defer_exec,
         }: SignableOrder,
     ) -> Result<SignedOrder> {
         let token_id = order.tokenId;
@@ -1468,6 +1470,8 @@ impl<K: Kind> Client<Authenticated<K>> {
             order_type,
             owner: self.state().credentials.key,
             post_only,
+            wire_expiration,
+            defer_exec,
         })
     }
 
@@ -2120,11 +2124,12 @@ impl<K: Kind> Client<Authenticated<K>> {
             size: None,
             amount: None,
             side: None,
-            nonce: None,
             expiration: None,
-            taker: None,
             order_type: None,
             post_only: Some(false),
+            metadata: None,
+            builder: None,
+            defer_exec: false,
             client: Client {
                 inner: Arc::clone(&self.inner),
                 #[cfg(feature = "heartbeats")]
